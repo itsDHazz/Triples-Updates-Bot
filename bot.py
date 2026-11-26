@@ -42,5 +42,4 @@ def check_feed_and_send_to_discord(client):
                 client.loop.create_task(lynn_channel.send(message))
 
         seen_posts.add(post_id)
-
-  seen_posts = set()
+seen_posts = set()
