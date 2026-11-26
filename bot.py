@@ -1,83 +1,271 @@
+
 import os
-import time
+import json
+import re
+import subprocess
 import requests
 import feedparser
-import discord
+from html import unescape
+
+# -----------------------------
+# SETTINGS
+# -----------------------------
 
 FEED_URL = "https://fxtwitter.com/triplescosmos/rss"
 
-UPDATE_CHANNEL_ID = 1575548561364357241
-LYNN_CHANNEL_ID = 1575548596735189083
-
-POLL_INTERVAL = 300
+UPDATE_CHANNEL_ID = "1575548561364357241"
+LYNN_CHANNEL_ID = "1575548596735189083"
 
 DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
 
-def check_feed_and_send_to_discord(client):
-    feed = feedparser.parse(FEED_URL)
+SEEN_FILE = "seen_posts.json"
 
+DISCORD_API = "https://discord.com/api/v10"
+
+
+# -----------------------------
+# CHECK REQUIRED SETTINGS
+# -----------------------------
+
+if not DISCORD_BOT_TOKEN:
+    raise RuntimeError("Missing DISCORD_BOT_TOKEN GitHub secret")
+
+
+# -----------------------------
+# LOAD PREVIOUSLY SENT POSTS
+# -----------------------------
+
+def load_seen_posts():
+    if not os.path.exists(SEEN_FILE):
+        return {}
+
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as file:
+            return json.load(file)
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+seen_posts = load_seen_posts()
+
+
+# -----------------------------
+# CLEAN RSS TEXT
+# -----------------------------
+
+def clean_text(value):
+    value = unescape(str(value or ""))
+    value = re.sub(r"<[^>]+>", " ", value)
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+
+# -----------------------------
+# SEND A DISCORD MESSAGE
+# -----------------------------
+
+def send_discord_message(channel_id, message):
+    url = f"{DISCORD_API}/channels/{channel_id}/messages"
+
+    headers = {
+        "Authorization": f"Bot {DISCORD_BOT_TOKEN}",
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "content": message,
+        "allowed_mentions": {"parse": []}
+    }
+
+    response = requests.post(
+        url,
+        headers=headers,
+        json=payload,
+        timeout=20
+    )
+
+    response.raise_for_status()
+
+
+# -----------------------------
+# FORMAT THE UPDATE
+# -----------------------------
+
+def make_message(title, summary, link):
+    parts = ["**New tripleS Update**"]
+
+    if title:
+        parts.append(title)
+
+    if summary and summary != title:
+        parts.append(summary)
+
+    if link:
+        parts.append(link)
+
+    message = "\n".join(parts)
+
+    # Discord messages have a 2,000-character limit.
+    if len(message) > 2000:
+        message = message[:1900] + "\n..."
+
+    return message
+
+
+# -----------------------------
+# CHECK THE RSS FEED
+# -----------------------------
+
+def check_feed():
+    print("Checking the tripleS RSS feed...")
+
+    response = requests.get(
+        FEED_URL,
+        headers={"User-Agent": "tripleS-Updates-Bot/1.0"},
+        timeout=30
+    )
+
+    response.raise_for_status()
+
+    feed = feedparser.parse(response.content)
+
+    if feed.bozo and not feed.entries:
+        raise RuntimeError("The RSS feed could not be read")
+
+    if not feed.entries:
+        print("No posts found in the feed.")
+        return
+
+    errors = []
+
+    # Process older posts before newer posts.
     for entry in reversed(feed.entries):
-        post_id = entry.get("id") or entry.get("link")
 
-        if not post_id or post_id in seen_posts:
+        post_id = (
+            entry.get("id")
+            or entry.get("guid")
+            or entry.get("link")
+        )
+
+        if not post_id:
             continue
 
-        title = entry.get("title", "New tripleS update")
+        post_id = str(post_id)
+
+        title = clean_text(entry.get("title", ""))
+        summary = clean_text(entry.get("summary", ""))
         link = entry.get("link", "")
-        summary = entry.get("summary", "")
 
-        message = f"**{title}**\n{summary}\n{link}"
+        message = make_message(title, summary, link)
 
-        update_channel = client.get_channel(UPDATE_CHANNEL_ID)
+        post_text = f"{title} {summary}".casefold()
 
-        if update_channel:
-            client.loop.create_task(update_channel.send(message))
+        mentions_lynn = (
+            "lynn" in post_text
+            or "린" in post_text
+        )
 
-        post_text = f"{title} {summary}".lower()
+        sent_to = seen_posts.setdefault(post_id, [])
 
-        if "lynn" in post_text or "린" in post_text:
-            lynn_channel = client.get_channel(LYNN_CHANNEL_ID)
+        # Send every new update to the main channel.
+        if "updates" not in sent_to:
+            try:
+                send_discord_message(
+                    UPDATE_CHANNEL_ID,
+                    message
+                )
 
-            if lynn_channel:
-                client.loop.create_task(lynn_channel.send(message))
+                sent_to.append("updates")
+                print(f"Posted update: {post_id}")
 
-        seen_posts.add(post_id)
-seen_posts = set()
-intents = discord.Intents.default()
+            except requests.RequestException as error:
+                print(f"Could not post to updates channel: {error}")
+                errors.append(str(error))
 
-client = discord.Client(intents=intents)
+        # Also send Lynn-related updates to the Lynn channel.
+        if mentions_lynn and "lynn" not in sent_to:
+            try:
+                send_discord_message(
+                    LYNN_CHANNEL_ID,
+                    message
+                )
+
+                sent_to.append("lynn")
+                print(f"Posted Lynn update: {post_id}")
+
+            except requests.RequestException as error:
+                print(f"Could not post to Lynn channel: {error}")
+                errors.append(str(error))
+
+    # Keep the history from growing indefinitely.
+    if len(seen_posts) > 500:
+        recent_items = list(seen_posts.items())[-500:]
+        seen_posts.clear()
+        seen_posts.update(recent_items)
+
+    with open(SEEN_FILE, "w", encoding="utf-8") as file:
+        json.dump(seen_posts, file, indent=2)
+
+    save_history()
+
+    if errors:
+        raise RuntimeError(
+            f"{len(errors)} Discord message(s) could not be sent."
+        )
+
+    print("Finished checking the feed.")
 
 
-@client.event
-async def on_ready():
-    print(f"Logged in as {client.user}")
-    check_feed_and_send_to_discord(client)
+# -----------------------------
+# SAVE POST HISTORY TO GITHUB
+# -----------------------------
 
-        feed = feedparser.parse(FEED_URL)
+def save_history():
+    subprocess.run(
+        ["git", "config", "user.name", "github-actions[bot]"],
+        check=True
+    )
 
-    for entry in reversed(feed.entries):
-        post_id = entry.get("id") or entry.get("link")
+    subprocess.run(
+        [
+            "git", "config", "user.email",
+            "41898282+github-actions[bot]@users.noreply.github.com"
+        ],
+        check=True
+    )
 
-        if not post_id or post_id in seen_posts:
-            continue
+    subprocess.run(
+        ["git", "add", SEEN_FILE],
+        check=True
+    )
 
-        title = entry.get("title", "New tripleS update")
-        link = entry.get("link", "")
-        summary = entry.get("summary", "")
+    result = subprocess.run(
+        ["git", "diff", "--cached", "--quiet"]
+    )
 
-        message = f"**{title}**\n{summary}\n{link}"
+    if result.returncode == 0:
+        print("No new post history to save.")
+        return
 
-        update_channel = client.get_channel(UPDATE_CHANNEL_ID)
+    if result.returncode != 1:
+        raise RuntimeError("Could not check Git changes.")
 
-        if update_channel:
-            client.loop.create_task(update_channel.send(message))
+    subprocess.run(
+        ["git", "commit", "-m", "Update sent post history"],
+        check=True
+    )
 
-        post_text = f"{title} {summary}".lower()
+    subprocess.run(
+        ["git", "push"],
+        check=True
+    )
 
-        if "lynn" in post_text or "린" in post_text:
-            lynn_channel = client.get_channel(LYNN_CHANNEL_ID)
+    print("Post history saved to GitHub.")
 
-            if lynn_channel:
-                client.loop.create_task(lynn_channel.send(message))
 
-        seen_posts.add(post_id)
+# -----------------------------
+# START THE BOT
+# -----------------------------
+
+if __name__ == "__main__":
+    check_feed()
