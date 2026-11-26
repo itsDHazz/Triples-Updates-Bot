@@ -11,7 +11,7 @@ from html import unescape
 # SETTINGS
 # -----------------------------
 
-FEED_URL = "https://fxtwitter.com/triplescosmos/rss"
+FEED_URL = "https://fxtwitter.com/triplescosmos/feed.xml"
 
 UPDATE_CHANNEL_ID = "1575548561364357241"
 LYNN_CHANNEL_ID = "1575548596735189083"
